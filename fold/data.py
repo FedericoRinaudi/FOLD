@@ -272,13 +272,13 @@ def one_hot(labels: List[int], num_classes: int) -> np.ndarray:
     return np.array([_one_hot(l, num_classes) for l in labels], dtype=np.float32)
 
 
-def _global_stats(padded: np.ndarray) -> np.ndarray:
-    """The three whole-trace quantities late-fused after pooling:
-    number of real packets, sum of timestamps, total size."""
-    n_packets = np.sum(np.any(padded != 0, axis=2), axis=1, keepdims=True)
-    total_time = np.sum(padded[:, :, 0], axis=1, keepdims=True)
-    total_size = np.sum(padded[:, :, 1], axis=1, keepdims=True)
-    return np.concatenate([n_packets, total_time, total_size], axis=1).astype(np.float32)
+def _global_stats(traces) -> np.ndarray:
+    """The three whole-trace quantities late-fused after pooling: number of
+    packets, sum of timestamps, total size.  Taken on the whole trace, before
+    it is cut to the model's length, so that a long (e.g. defended) trace
+    still shows its true volume."""
+    return np.array([[len(t), sum(p[0] for p in t), sum(p[1] for p in t)] for t in traces],
+                    dtype=np.float32).reshape(-1, 3)
 
 
 def _add_derived_features(seq: np.ndarray) -> np.ndarray:
@@ -333,7 +333,7 @@ def sequence_features(traces, target_length: int) -> Tuple[np.ndarray, np.ndarra
     statistics that are fused back in after pooling.
     """
     padded = pad_traces(traces, target_length)
-    stats = _global_stats(padded)
+    stats = _global_stats(traces)
 
     seq = padded.copy()
     seq[..., _F_SIZE] /= _SIZE_SCALE
@@ -519,7 +519,7 @@ class Encoder:
         """E3 reads the raw padded packets three ways: as a sequence, as a grid
         and flattened together with the three whole-trace statistics."""
         padded = pad_traces(traces, self.target_length)
-        flat = np.concatenate([padded.reshape(len(padded), -1), _global_stats(padded)], axis=1)
+        flat = np.concatenate([padded.reshape(len(padded), -1), _global_stats(traces)], axis=1)
         return {"fcnn_input": flat, "cnn_input": padded[..., np.newaxis], "gru_input": padded}
 
     def df(self, traces) -> dict:
