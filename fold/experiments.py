@@ -20,9 +20,11 @@ import numpy as np
 from fold import metrics as M
 from fold.data import (Encoder, apply_defense, load_balanced, load_traces,
                        one_hot, split_data)
+from fold.models.dns_sequence import DnsSequence
 from fold.models.forest import RandomForest
+from fold.models.siby import Siby
 from fold.predictions import Predictions
-from fold.training import (configure_gpu, fit, fit_closed_world, fit_open_world,
+from fold.training import (configure_gpu, e3_model, fit, fit_closed_world, fit_open_world,
                            predict_sequence, sequence_model, single_head_model)
 
 if TYPE_CHECKING:                      # only for the annotations below
@@ -78,6 +80,8 @@ class Config:
     batch_size: int = 16
     epochs: int = 500
     n1_head: bool = False
+    e3_gru: Optional[tuple] = None      # None: E3's own GRU stack
+    e3_cnn_pool: int = 1
 
     @property
     def is_open_world(self) -> bool:
@@ -502,6 +506,93 @@ def run_df(cfg: Config) -> None:
 
 
 # ---------------------------------------------------------------------------
+# E3
+# ---------------------------------------------------------------------------
+
+def run_e3(cfg: Config) -> None:
+    """Train E3.  Like TR it has a monitored head, so in the open world
+    background traces weigh only on that head."""
+    configure_gpu()
+    split, background = context(cfg)
+    encoder = split.encoder()
+    print(f"[exp {cfg.experiment_id}] training e3 ({cfg.epochs} epochs ceiling) ...")
+
+    def data(monitored: TraceSet, back: List):
+        multi, binary = encoder.labels(monitored.labels)
+        n = len(back)
+        inputs = encoder.e3(monitored.traces + back)
+        outputs = {"multi_output": np.concatenate([multi, np.zeros((n, encoder.num_classes), np.float32)]),
+                   "binary_output": np.concatenate([binary, np.zeros(n, np.float32)])}
+        weights = {"multi_output": np.concatenate([np.ones(len(monitored), np.float32),
+                                                   np.zeros(n, np.float32)]),
+                   "binary_output": np.ones(len(monitored) + n, np.float32)}
+        return inputs, outputs, weights
+
+    train_in, train_out, train_w = data(split.train, background.train)
+    val_in, val_out, _ = data(split.val, background.val)
+    model = e3_model(encoder, gru_units=cfg.e3_gru, cnn_pool=cfg.e3_cnn_pool)
+    fit(model, train_in, train_out, val_in, val_out, sample_weight=train_w,
+        epochs=cfg.epochs, batch_size=cfg.batch_size)
+
+    def predict(traces):
+        out = model.predict(encoder.e3(traces), batch_size=cfg.batch_size, verbose=0)
+        return out["multi_output"], out["binary_output"].ravel()
+
+    out = Predictions()
+    out.test_monitored_probs, out.test_monitored_score = predict(split.test.traces)
+    if cfg.is_open_world:
+        out.test_background_probs, out.test_background_score = predict(background.test)
+        out.val_monitored_probs, out.val_monitored_score = predict(split.val.traces)
+        out.val_background_probs, out.val_background_score = predict(background.val)
+    out.save(predictions_path(cfg, "e3"))
+    print(f"[exp {cfg.experiment_id}] e3 done")
+
+
+# ---------------------------------------------------------------------------
+# Siby and DNS-Sequence, the two baselines from the DNS literature
+# ---------------------------------------------------------------------------
+
+def run_siby(cfg: Config) -> None:
+    """Fit Siby's n-gram forest.  Like our forest it has no monitored head, so
+    the open world scores a trace by its class confidence."""
+    split, background = context(cfg)
+    print(f"[exp {cfg.experiment_id}] fitting siby ...")
+    model = Siby(split.num_classes, cfg.experiment_id).fit(split.train.traces, split.train.labels)
+
+    out = Predictions(test_monitored_probs=model.predict_proba(split.test.traces))
+    if cfg.is_open_world:
+        out.test_background_probs = model.predict_proba(background.test)
+        out.val_monitored_probs = model.predict_proba(split.val.traces)
+        out.val_background_probs = model.predict_proba(background.val)
+    out.save(predictions_path(cfg, "siby"))
+    print(f"[exp {cfg.experiment_id}] siby done")
+
+
+def run_dns_sequence(cfg: Config) -> None:
+    """Fit the DNS-Sequence k-NN.  In the open world a trace is monitored when
+    its nearest neighbour is closer than a threshold set on validation; the
+    score maps that threshold to 0.5."""
+    split, background = context(cfg)
+    print(f"[exp {cfg.experiment_id}] fitting dns-sequence ...")
+    model = DnsSequence(split.num_classes).fit(split.train.traces, split.train.labels)
+
+    out = Predictions()
+    out.test_monitored_probs, dist = model.predict_proba(split.test.traces)
+    if cfg.is_open_world:
+        cut = model.threshold(split.val.traces, split.val.labels)
+        score = lambda d: np.clip(1.0 - d / (2.0 * cut), 0.0, 1.0)
+        out.test_monitored_score = score(dist)
+        out.test_background_probs, d = model.predict_proba(background.test)
+        out.test_background_score = score(d)
+        out.val_monitored_probs, d = model.predict_proba(split.val.traces)
+        out.val_monitored_score = score(d)
+        out.val_background_probs, d = model.predict_proba(background.val)
+        out.val_background_score = score(d)
+    out.save(predictions_path(cfg, "dns-sequence"))
+    print(f"[exp {cfg.experiment_id}] dns-sequence done")
+
+
+# ---------------------------------------------------------------------------
 # Evaluation
 # ---------------------------------------------------------------------------
 
@@ -511,7 +602,7 @@ def run_evaluate(cfg: Config) -> None:
     y_test = np.array(split.test.labels)
 
     available = {name: Predictions.load(predictions_path(cfg, name))
-                 for name in (*FAMILY, "df")
+                 for name in (*FAMILY, "e3", "siby", "dns-sequence", "df")
                  if predictions_path(cfg, name).exists()}
 
     report = {"scenario": cfg.scenario, "defense": cfg.defense,

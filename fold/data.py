@@ -515,6 +515,13 @@ class Encoder:
         """The convolutional baseline reads the raw padded packets."""
         return {"cnn_input": pad_traces(traces, self.target_length)[..., np.newaxis]}
 
+    def e3(self, traces) -> dict:
+        """E3 reads the raw padded packets three ways: as a sequence, as a grid
+        and flattened together with the three whole-trace statistics."""
+        padded = pad_traces(traces, self.target_length)
+        flat = np.concatenate([padded.reshape(len(padded), -1), _global_stats(padded)], axis=1)
+        return {"fcnn_input": flat, "cnn_input": padded[..., np.newaxis], "gru_input": padded}
+
     def df(self, traces) -> dict:
         return {"df_input": direction_channel(traces, self.target_length)}
 

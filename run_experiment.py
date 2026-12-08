@@ -25,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_DATASET = HERE / "data" / "odoh_traces.csv"
 DEFAULT_BACKGROUND = HERE / "data" / "background_pool.csv"
 
-MODELS = ("forest", "transformer", "fold", "cnn", "df", "evaluate",
+MODELS = ("forest", "transformer", "fold", "cnn", "e3", "siby", "dns-sequence", "df", "evaluate",
           "static-sweep", "location")
 
 
@@ -36,7 +36,7 @@ def parse_args():
 
     p.add_argument("--model", required=True, choices=MODELS,
                    help="forest, transformer and fold are the attack and its two "
-                        "branches; cnn and df are the baselines; evaluate reads "
+                        "branches; cnn, e3, siby, dns-sequence and df are the baselines; evaluate reads "
                         "back the predictions and writes result.json; "
                         "static-sweep trains once on clean traffic and evaluates "
                         "on many defended test sets; location holds one client "
@@ -71,6 +71,14 @@ def parse_args():
                    default=[0.10, 0.30, 0.50, 0.70, 1.00],
                    help="for --model static-sweep: the defense probabilities")
 
+    p.add_argument("--e3-gru", type=lambda s: tuple(int(u) for u in s.split(",")),
+                   default=None, metavar="UNITS",
+                   help="for --model e3: widths of a reduced GRU stack, e.g. 128,64 "
+                        "(the first layer shared); default: E3's own 512,256,128,64,64")
+    p.add_argument("--e3-cnn-pool", type=int, default=1,
+                   help="for --model e3: max-pooling along the packets after each "
+                        "convolution; 1 is E3 as published")
+
     p.add_argument("--epochs", type=int, default=500,
                    help="ceiling; training ends on early stopping")
     p.add_argument("--batch-size", type=int, default=16)
@@ -88,12 +96,14 @@ def defense_config(args) -> dict:
 
 def main():
     args = parse_args()
-    from fold.experiments import (Config, run_cnn, run_df, run_evaluate, run_fold,
-                                  run_forest, run_location, run_static_sweep,
-                                  run_transformer, seed_everything)
+    from fold.experiments import (Config, run_cnn, run_df, run_dns_sequence, run_e3,
+                                  run_evaluate, run_fold, run_forest, run_location,
+                                  run_siby, run_static_sweep, run_transformer,
+                                  seed_everything)
 
     RUNNERS = {"forest": run_forest, "transformer": run_transformer, "fold": run_fold,
-               "cnn": run_cnn, "df": run_df, "evaluate": run_evaluate}
+               "cnn": run_cnn, "e3": run_e3, "siby": run_siby,
+               "dns-sequence": run_dns_sequence, "df": run_df, "evaluate": run_evaluate}
 
     defense = defense_config(args)
     scenario = ("open-world" if args.open_world
@@ -110,7 +120,8 @@ def main():
                  background_ratio=args.background_ratio,
                  background_pool=args.background_pool,
                  batch_size=args.batch_size, epochs=args.epochs,
-                 n1_head=args.n1_head)
+                 n1_head=args.n1_head, e3_gru=args.e3_gru,
+                 e3_cnn_pool=args.e3_cnn_pool)
     seed_everything(cfg.seed)
 
     # The two experiments that vary the test set take what they vary it by.

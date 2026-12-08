@@ -11,6 +11,7 @@ from tensorflow import keras
 from fold.data import PACKET_FEATURES, SEQUENCE_FEATURES
 from fold.models.cnn import build_cnn
 from fold.models.df import build_df
+from fold.models.e3 import build_e3
 from fold.models.transformer import build_fold, build_transformer
 
 #: Patience of the early-stopping callback, in epochs.
@@ -80,6 +81,24 @@ def sequence_model(name: str, encoder, *, binary_loss_weight: float,
                       "aux_multi_output": AUX_LOSS_WEIGHT},
         weighted_metrics={"binary_output": [], "multi_output": [],
                           "aux_multi_output": []})
+    return model
+
+
+def e3_model(encoder, *, gru_units=None, cnn_pool: int = 1) -> keras.Model:
+    """Build and compile E3 with the optimiser and loss weights of the original.
+
+    ``gru_units`` is None for the original GRU stack, or the widths of a
+    reduced one, whose first layer is the only shared one.
+    """
+    variant = {} if gru_units is None else {"gru_units": gru_units, "gru_shared": 1}
+    model = build_e3(encoder.target_length, PACKET_FEATURES, encoder.num_classes,
+                     cnn_pool=cnn_pool, **variant)
+    model.compile(
+        optimizer=keras.optimizers.Adam(learning_rate=1e-4),
+        loss={"binary_output": "binary_crossentropy", "multi_output": _smoothed()},
+        metrics={"binary_output": ["accuracy"], "multi_output": ["categorical_accuracy"]},
+        loss_weights={"binary_output": 0.3, "multi_output": 1.0},
+        weighted_metrics={"binary_output": [], "multi_output": []})
     return model
 
 
